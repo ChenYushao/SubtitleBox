@@ -1,5 +1,5 @@
 """
-transcribe.py - 使用 mlx-whisper (Large V3) 轉錄日語音軌
+transcribe.py - 使用 mlx-audio (Whisper Large V3) 轉錄日語音軌
 """
 import subprocess
 import tempfile
@@ -20,7 +20,27 @@ VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".flv"}
 MLX_MODEL = "mlx-community/whisper-large-v3-mlx"
 
 # Whisper initial prompt：引導模型輸出日語，抑制幻覺與英文混入
-INITIAL_PROMPT = "日本語のアダルトビデオ。あっ、はぁ、んっ、うぁ、ふぁ、ひゃ。いや、やだ、やめて、ダメ、ダメです。気持ちいい、気持ちいいです、すごい、いいよ、もっと、もっとして、もっと奥まで、全部入れて、いっぱい出して。イクイク、イキそう、イッちゃう、中に出さないで、出さないで。大きい、硬い、濡れてる、恥ずかしい、見ないで、声出ちゃう。感じてる、感じちゃう、もう限界、エロい。お願い、許して、そこダメ、気持ちよすぎる、止まらない、ずっとして、激しくして。射精、中出し、フェラ、クンニ、おちんちん、乳首、性感帯、クリトリス。"
+INITIAL_PROMPT = "日本語のアダルトビデオ。あっ、はぁ、んっ、うぁ、ふぁ、ひゃ、んー。ダメ、イク、イキそう、気持ちいい、中に出さないで。射精、中出し、フェラ、クンニ、おちんちん、乳首、性感帯、クリトリス。"
+
+
+def _ensure_whisper_processor() -> None:
+    """
+    mlx-community/whisper-large-v3-mlx 是給舊版 mlx-whisper 套件打包的，
+    缺少 mlx-audio 需要的 WhisperProcessor 檔案。
+    首次載入失敗時自動從 openai/whisper-large-v3 下載補齊（小檔，約 5MB）。
+    """
+    from huggingface_hub import snapshot_download
+    from transformers import WhisperProcessor
+
+    snapshot_path = Path(snapshot_download(MLX_MODEL, local_files_only=True))
+    if (snapshot_path / "preprocessor_config.json").exists() or \
+       (snapshot_path / "processor_config.json").exists():
+        return
+
+    print("[transcribe] 自動補充 WhisperProcessor 檔案（首次執行）...")
+    proc = WhisperProcessor.from_pretrained("openai/whisper-large-v3")
+    proc.save_pretrained(str(snapshot_path))
+    print("[transcribe] WhisperProcessor 補充完成")
 
 
 def extract_audio(video_path: Path, audio_path: Path) -> None:
@@ -52,8 +72,8 @@ def transcribe(input_path: str | Path, audio_save_path: Path | None = None) -> L
     Returns:
         List[Segment]，每個 Segment 含 start、end、text
     """
-    import mlx_whisper
     import mlx.core as mx
+    from mlx_audio.stt.utils import load_model as stt_load
 
     input_path = Path(input_path)
     if not input_path.exists():
@@ -84,37 +104,39 @@ def transcribe(input_path: str | Path, audio_save_path: Path | None = None) -> L
         audio_path = input_path
         cleanup = False
 
-    mx.set_cache_limit(100_000_000)  # 防止 word_timestamps memory leak
     try:
-        _tokenizer = mlx_whisper.tokenizer.get_tokenizer(multilingual=True, language="ja")
-        token_count = len(_tokenizer.encode(INITIAL_PROMPT))
-        if token_count > 224:
-            print(f"[transcribe] 警告：initial_prompt 超過 224 tokens（{token_count} tokens），Whisper 會截斷")
-        print(f"[transcribe] 開始轉錄（mlx-whisper Large V3，prompt={token_count} tokens）...")
-        result = mlx_whisper.transcribe(
+        print(f"[transcribe] 開始轉錄（mlx-audio Whisper Large V3）...")
+        try:
+            model = stt_load(MLX_MODEL)
+        except ValueError as e:
+            if "Processor not found" not in str(e):
+                raise
+            _ensure_whisper_processor()
+            model = stt_load(MLX_MODEL)
+
+        result = model.generate(
             str(audio_path),
-            path_or_hf_repo=MLX_MODEL,
             language="ja",
             initial_prompt=INITIAL_PROMPT,
-            word_timestamps=True,
-            fp16=True,
             verbose=False,
-            compression_ratio_threshold=1.8,
+            compression_ratio_threshold=2.4,
             logprob_threshold=-1.0,
-            no_speech_threshold=0.6,
-            hallucination_silence_threshold=3.0,
+            no_speech_threshold=0.4,
+            hallucination_silence_threshold=2.0,
             condition_on_previous_text=True,
-            suppress_tokens="",
+            carry_initial_prompt=True,
             temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0),
-            best_of=5,
             prepend_punctuations="\"'¿([{-「『【〔（",
             append_punctuations="\"'.。,，!！?？:：\")]}、」』】〕）～…",
         )
+
+        # 釋放模型
+        del model
         mx.clear_cache()
 
         all_segments: List[Segment] = [
             Segment(start=s["start"], end=s["end"], text=s["text"].strip())
-            for s in result["segments"]
+            for s in (result.segments or [])
             if s["text"].strip()
         ]
         print(f"[transcribe] 完成，共 {len(all_segments)} 段")

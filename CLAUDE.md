@@ -56,7 +56,7 @@ SubtitleBox/
 
 ### transcribe.py
 - 使用 `mlx_whisper`，model: `mlx-community/whisper-large-v3-mlx`
-- `language="ja"`，`word_timestamps=True`
+- `language="ja"`，`word_timestamps=False`（segment-level 時間戳即可）
 - 回傳 `List[Segment]`，每個 Segment 包含 `start`, `end`, `text`
 - 支援直接輸入影片檔（內部用 ffmpeg 抽音軌到暫存檔）
 
